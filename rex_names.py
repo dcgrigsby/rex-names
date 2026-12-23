@@ -4,11 +4,13 @@ rex-names  a daemon that names sessions after their projects and sorts them
 rex-title  a command an agent runs to name its own pane and tab
 """
 import argparse
+from contextlib import closing
 import json
 import os
 import plistlib
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -22,17 +24,8 @@ EVERY = 3  # seconds between looks
 SERVICE = "com.dcgrigsby.rex-names"
 PLIST = Path.home() / f"Library/LaunchAgents/{SERVICE}.plist"
 LOG = Path.home() / "Library/Logs/rex-names.log"
-PROBLEMS = (LookupError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError)
-
-# The words Rex 1.0.1 builds session names from, such as humming-summit. If a newer Rex
-# has more, sessions using them keep Rex's name until the words are added here.
-FIRST = set("""arid bold calm dawn amber brave crisp dusty eager lunar misty quiet solar still tidal
-    wispy cosmic fading floral gentle hidden lively silent sunlit humming morning rolling
-    drifting electric floating polished restless twilight""".split())
-SECOND = set("""cove dune mesa moor pine reef isle vale atoll basin brook cedar cliff ember fjord
-    glade ridge river shoal spire bluff creek delta marsh oasis canyon forest hollow lagoon
-    meadow sierra steppe summit tundra valley willow alcove grotto quarry strait harbour
-    orchard prairie thicket narrows savanna terrace""".split())
+PROBLEMS = (LookupError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error,
+            subprocess.SubprocessError)
 
 
 def rex(*args):
@@ -68,9 +61,14 @@ def agent(process):
 
 # The daemon: session names and order
 
-def made_up(label):
-    first, _, second = label.partition("-")
-    return first in FIRST and second in SECOND
+def default_labels():
+    """Read Rex's own default-label flag from the local server's snapshot."""
+    log_path = rex("server", "status", "--json")["log_path"]
+    if not log_path:
+        raise RuntimeError("Rex server did not report a log path for its snapshot")
+    database = Path(log_path).with_suffix("") / "snapshot" / "snapshot.db"
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+        return dict(conn.execute("SELECT id, label FROM sessions WHERE label_is_default = 1"))
 
 
 def root(folder):
@@ -98,9 +96,15 @@ reported = {}  # The last problem logged for each session, so it isn't logged ev
 def tidy():
     """Name each session that needs it, then sort them all."""
     sessions = list_sessions()
+    snapshot_error = None
+    try:
+        defaults = default_labels() if sessions else {}
+    except PROBLEMS as error:
+        defaults = {}
+        snapshot_error = error
     for session in sessions:
         old = session["label"]
-        if not made_up(old):
+        if defaults.get(session["session_id"]) != old:
             continue
         try:
             roots = projects(session["session_id"])
@@ -125,6 +129,8 @@ def tidy():
             break
         if index < len(now) and now[index] != want[index]:
             rex("session", "move", want[index]["session_id"], "--index", str(index + 1))
+    if snapshot_error:
+        raise snapshot_error
 
 
 def run():

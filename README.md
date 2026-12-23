@@ -46,7 +46,7 @@ If your agents open others in Rex panes, start those pane labels with `agent: `.
 
 ## Limits
 
-- Rex's made-up names are recognized by the words Rex 1.0.1 uses. If a newer Rex adds words, sessions with those names are left alone until the words are added to `rex_names.py`. If you happen to choose two of its words yourself, such as `silent-river`, the daemon will treat the name as made up.
+- The daemon reads the `label_is_default` flag from the local Rex server's SQLite snapshot in read-only mode. It works regardless of the words Rex uses, including when you choose a name that resembles a generated one. If the snapshot is unavailable or its schema changes, the daemon keeps sorting sessions and skips renaming until it can read the flag again.
 - If you rename a session at the same instant as the daemon, the daemon's name can win.
 
 ## Update or remove

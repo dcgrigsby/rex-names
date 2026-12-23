@@ -3,6 +3,7 @@ import io
 import itertools
 import os
 import plistlib
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,9 +13,12 @@ import rex_names as names
 
 
 class Sessions(unittest.TestCase):
-    def tidy(self, *sessions, during=None):
+    def tidy(self, *sessions, generated=(), during=None, stale=None):
         """Each session is (label, [(program, folder, pane label), ...]). Returns the labels."""
         order = [dict(session_id=str(i), label=label) for i, (label, _) in enumerate(sessions)]
+        defaults = {s["session_id"]: s["label"] for s in order if s["label"] in generated}
+        if stale:
+            defaults.update(stale)
 
         def rex(*args):
             if args[:2] == ("session", "ls"):
@@ -41,6 +45,7 @@ class Sessions(unittest.TestCase):
 
         names.reported.clear()
         with mock.patch.object(names, "rex", side_effect=rex), \
+             mock.patch.object(names, "default_labels", return_value=defaults), \
              mock.patch.object(names, "root", side_effect=lambda folder: folder), \
              mock.patch("sys.stdout", new_callable=io.StringIO) as self.out:
             names.tidy()
@@ -48,15 +53,26 @@ class Sessions(unittest.TestCase):
         return [s["label"] for s in order]
 
     def test_names_and_sorts(self):
-        self.assertEqual(self.tidy(("zed", []), ("Beta", []), ("humming-summit", [("codex", "/x/proj")])),
+        self.assertEqual(self.tidy(("zed", []), ("Beta", []), ("humming-summit", [("codex", "/x/proj")]),
+                                   generated=("humming-summit",)),
                          ["Beta", "proj", "zed"])
 
     def test_quiet_oasis_is_a_generated_name(self):
-        self.assertEqual(self.tidy(("quiet-oasis", [("codex", "/x/cassutt-iiim")])),
+        self.assertEqual(self.tidy(("quiet-oasis", [("codex", "/x/cassutt-iiim")]),
+                                   generated=("quiet-oasis",)),
                          ["cassutt-iiim"])
 
+    def test_any_generated_label_counts(self):
+        self.assertEqual(self.tidy(("a new kind of generated name", [("codex", "/x/proj")]),
+                                   generated=("a new kind of generated name",)), ["proj"])
+
+    def test_stale_snapshot_cannot_override_current_label(self):
+        self.assertEqual(self.tidy(("my-project", [("codex", "/x/proj")]),
+                                   stale={"0": "quiet-oasis"}), ["my-project"])
+
     def test_hidden_folder_loses_its_dot(self):
-        self.assertEqual(self.tidy(("dawn-moor", [("claude", "/x/.config")])), ["config"])
+        self.assertEqual(self.tidy(("dawn-moor", [("claude", "/x/.config")]),
+                                   generated=("dawn-moor",)), ["config"])
 
     def test_agent_run_by_an_interpreter_counts(self):
         self.assertEqual(names.agent({"name": "node", "argv0": "node", "script": "/x/bin/pi"}), "pi")
@@ -67,29 +83,34 @@ class Sessions(unittest.TestCase):
             self.assertEqual((names.list_sessions(), names.list_blocks("s")), ([], []))
 
     def test_chosen_names_stay(self):
-        for label in ("client-work", "humming", "humming-work", "Humming-summit"):
+        for label in ("client-work", "humming", "humming-work", "Humming-summit", "quiet-oasis"):
             with self.subTest(label):
                 self.assertEqual(self.tidy((label, [("claude", "/x/proj")])), [label])
 
     def test_waits_for_an_agent(self):
-        self.assertEqual(self.tidy(("arid-shoal", [("fish", "/x/proj")])), ["arid-shoal"])
+        self.assertEqual(self.tidy(("arid-shoal", [("fish", "/x/proj")]),
+                                   generated=("arid-shoal",)), ["arid-shoal"])
 
     def test_several_projects_or_a_taken_name_stay(self):
         for panes in ([("claude", "/a"), ("codex", "/b")], [("claude", "/a/same"), ("codex", "/b/same")]):
-            self.assertEqual(self.tidy(("arid-shoal", panes)), ["arid-shoal"])
-        self.assertEqual(self.tidy(("arid-shoal", [("claude", "/proj")]), ("Proj", [])),
+            self.assertEqual(self.tidy(("arid-shoal", panes), generated=("arid-shoal",)), ["arid-shoal"])
+        self.assertEqual(self.tidy(("arid-shoal", [("claude", "/proj")]), ("Proj", []),
+                                   generated=("arid-shoal",)),
                          ["arid-shoal", "Proj"])
 
     def test_helpers_do_not_count(self):
-        self.assertEqual(self.tidy(("arid-shoal", [("claude", "/a"), ("codex", "/b", "agent: Review")])), ["a"])
+        self.assertEqual(self.tidy(("arid-shoal", [("claude", "/a"), ("codex", "/b", "agent: Review")]),
+                                   generated=("arid-shoal",)), ["a"])
 
     def test_rename_made_meanwhile_stays(self):
         def someone(order):
             order[0]["label"] = "Mine"
-        self.assertEqual(self.tidy(("arid-shoal", [("claude", "/a")]), during=someone), ["Mine"])
+        self.assertEqual(self.tidy(("arid-shoal", [("claude", "/a")]),
+                                   generated=("arid-shoal",), during=someone), ["Mine"])
 
     def test_one_closing_session_does_not_stop_the_rest(self):
-        self.assertEqual(self.tidy(("arid-shoal", None), ("dawn-moor", [("claude", "/a")])), ["a", "arid-shoal"])
+        self.assertEqual(self.tidy(("arid-shoal", None), ("dawn-moor", [("claude", "/a")]),
+                                   generated=("arid-shoal", "dawn-moor")), ["a", "arid-shoal"])
         self.assertEqual(self.out.getvalue().count("skipped"), 1)
 
     def test_every_order_sorts(self):
@@ -105,6 +126,40 @@ class Sessions(unittest.TestCase):
         with mock.patch.object(names.subprocess, "run", return_value=done) as run:
             names.rex("ls")
         self.assertEqual(run.call_args.args[0], ["rex", "--autostart=false", "ls"])
+
+    def test_default_flag_is_read_from_snapshot(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "server.log"
+            database = log.with_suffix("") / "snapshot" / "snapshot.db"
+            database.parent.mkdir(parents=True)
+            with sqlite3.connect(database) as conn:
+                conn.execute("CREATE TABLE sessions (id TEXT, label TEXT, label_is_default INTEGER)")
+                conn.executemany("INSERT INTO sessions VALUES (?, ?, ?)", [
+                    ("generated", "new-random-name", 1), ("manual", "quiet-oasis", 0),
+                    ("unknown", "bad-flag", None),
+                ])
+            conn.close()
+            with mock.patch.object(names, "rex", return_value={"log_path": str(log)}):
+                self.assertEqual(names.default_labels(), {"generated": "new-random-name"})
+
+    def test_missing_snapshot_is_not_created(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "server.log"
+            database = log.with_suffix("") / "snapshot" / "snapshot.db"
+            database.parent.mkdir(parents=True)
+            with mock.patch.object(names, "rex", return_value={"log_path": str(log)}):
+                with self.assertRaises(sqlite3.Error):
+                    names.default_labels()
+            self.assertFalse(database.exists())
+
+    def test_unavailable_snapshot_prevents_renames(self):
+        session = dict(session_id="s", label="quiet-oasis")
+        with mock.patch.object(names, "list_sessions", return_value=[session]), \
+             mock.patch.object(names, "default_labels", side_effect=sqlite3.OperationalError("missing")), \
+             mock.patch.object(names, "projects") as projects:
+            with self.assertRaises(sqlite3.OperationalError):
+                names.tidy()
+            projects.assert_not_called()
 
 
 class Install(unittest.TestCase):
