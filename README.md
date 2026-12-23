@@ -31,8 +31,9 @@ Every three seconds, the daemon looks for sessions that still have a name Rex ma
 It leaves the name alone if:
 
 - you chose it
-- the project already has a session
 - agents from different projects share the session
+
+If the project already has a session, the daemon moves the new session's tabs into it, with everything in them still running, and closes the empty session. If Rex's app was showing the new session, it switches to the tab in its new place. That needs Remote Control turned on in the app. To keep a second session for a project, name it yourself. If the session with that name is for a different project, nothing moves and the log says so.
 
 A session keeps its name if you later use it for another project. The daemon always sorts sessions, so it will undo an order you set by hand.
 
@@ -48,6 +49,8 @@ If your agents open others in Rex panes, start those pane labels with `agent: `.
 
 - The daemon reads the `label_is_default` flag from the local Rex server's SQLite snapshot in read-only mode. It works regardless of the words Rex uses, including when you choose a name that resembles a generated one. If the snapshot is unavailable or its schema changes, the daemon keeps sorting sessions and skips renaming until it can read the flag again.
 - If you rename a session at the same instant as the daemon, the daemon's name can win.
+- Rex can't close a session only if it is empty. The daemon checks just before closing one it emptied, but a tab opened there in that instant would be lost.
+- Rex doesn't say which session is on screen, so the app switches even if you moved to another session in the seconds before the merge.
 
 ## Update or remove
 

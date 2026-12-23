@@ -78,16 +78,74 @@ def root(folder):
     return (git.stdout.strip() if git.returncode == 0 else "") or os.path.realpath(folder)
 
 
-def projects(session):
-    """The root folders of the agents open in a session."""
-    found = set()
+def agents(session):
+    """The agents open in a session, as (window ID, root folder)."""
+    found = []
     for block in list_blocks(session):
         if block["label"].startswith(HELPER) or "terminal" not in block.get("flavor", ""):
             continue
         front = processes(session, block["block_id"]).get("foreground") or {}
         if front.get("cwd") and agent(front):
-            found.add(root(front["cwd"]))
+            found.append((block.get("window_id"), root(front["cwd"])))
     return found
+
+
+def projects(session):
+    """The root folders of the agents open in a session."""
+    return {folder for _, folder in agents(session)}
+
+
+def belongs(session, project):
+    """Whether a session is for a project: by its agents, or by its terminals if it has none."""
+    working = projects(session)
+    if working:
+        return project in working
+    for block in list_blocks(session):
+        if "terminal" in block.get("flavor", ""):
+            front = processes(session, block["block_id"]).get("foreground") or {}
+            if front.get("cwd") and root(front["cwd"]) == project:
+                return True
+    return False
+
+
+def still(session, label):
+    """Whether a session is open and still has this name."""
+    return any(s["session_id"] == session and s["label"] == label for s in list_sessions())
+
+
+emptied = set()  # Sessions whose tabs were all moved, until they are closed.
+
+
+def close_empty(session, label):
+    """Close a session we emptied. Killing one ends its programs, so check right before."""
+    if not list_blocks(session) and still(session, label):
+        rex("session", "kill", session)
+    emptied.discard(session)
+
+
+def merge(session, label, target):
+    """Move a session's tabs to another session, show them there, and close the empty one."""
+    view = rex("session", "inspect", session, "--json")
+    active = view.get("active_window_id")
+    # Rex records an owner once an app has shown a pane. Only those apps need to follow it.
+    owners = {b["owner"] for b in list_blocks(session)
+              if b.get("window_id") == active and b.get("owner")}
+    # Tabs with agents go last. If a move fails, one is still here to prompt the next try.
+    busy = {window for window, _ in agents(session)}
+    windows = sorted((w["window_id"] for w in view["windows"] or []), key=lambda w: w in busy)
+    for window in windows:
+        if not still(session, label):
+            raise LookupError("it was renamed or closed during the merge")
+        rex("window", "move", "-s", session, window, "--to", target,
+            *(["--focus"] if window == active else []))
+    emptied.add(session)
+    for owner in sorted(owners):
+        try:
+            rex("-C", owner, "do", "session.select", f"session_id={target}",
+                f"window_id={active}", "--json")
+        except PROBLEMS as error:  # The app is closed, or its Remote Control is off.
+            print(f"could not switch the app: {error}", flush=True)
+    close_empty(session, label)
 
 
 reported = {}  # The last problem logged for each session, so it isn't logged every time.
@@ -107,15 +165,26 @@ def tidy():
         if defaults.get(session["session_id"]) != old:
             continue
         try:
+            if session["session_id"] in emptied:  # Closing it failed last time.
+                close_empty(session["session_id"], old)
+                continue
             roots = projects(session["session_id"])
-            name = os.path.basename(roots.pop()).lstrip(".") if len(roots) == 1 else ""
+            project = roots.pop() if len(roots) == 1 else ""
+            name = os.path.basename(project).lstrip(".")
             if not name:
                 continue  # No agent yet, or several projects.
             now = {s["session_id"]: s["label"] for s in list_sessions()}
             if now.get(session["session_id"]) != old:
                 continue  # Closed or renamed while we looked.
-            if name.casefold() in {label.casefold() for label in now.values()}:
-                continue  # The project already has a session.
+            taken = [i for i, label in now.items() if label.casefold() == name.casefold()
+                     and i != session["session_id"]]
+            if taken:  # The project already has a session, unless it only shares the name.
+                target = next((i for i in taken if belongs(i, project)), None)
+                if not target:
+                    raise LookupError(f"another session is already named {name}")
+                merge(session["session_id"], old, target)
+                print(f"merged {old} into {now[target]}", flush=True)
+                continue
             rex("session", "rename", "--", session["session_id"], name)
             print(f"named {old} {name}", flush=True)
         except PROBLEMS as error:  # One bad session mustn't hold up the others.

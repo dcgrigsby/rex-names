@@ -94,9 +94,24 @@ class Sessions(unittest.TestCase):
     def test_several_projects_or_a_taken_name_stay(self):
         for panes in ([("claude", "/a"), ("codex", "/b")], [("claude", "/a/same"), ("codex", "/b/same")]):
             self.assertEqual(self.tidy(("arid-shoal", panes), generated=("arid-shoal",)), ["arid-shoal"])
-        self.assertEqual(self.tidy(("arid-shoal", [("claude", "/proj")]), ("Proj", []),
-                                   generated=("arid-shoal",)),
-                         ["arid-shoal", "Proj"])
+        for other in ([], [("claude", "/elsewhere/proj")],
+                      [("claude", "/elsewhere/proj"), ("fish", "/proj")]):
+            self.assertEqual(self.tidy(("arid-shoal", [("claude", "/proj")]), ("Proj", other),
+                                       generated=("arid-shoal",)),
+                             ["arid-shoal", "Proj"])
+            self.assertEqual(self.out.getvalue().count("already named"), 1)
+
+    def test_second_session_for_a_project_merges(self):
+        for program in ("codex", "fish"):  # The first session may have no agent now.
+            with self.subTest(program), mock.patch.object(names, "merge") as merge:
+                self.tidy(("arid-shoal", [("claude", "/proj")]), ("Proj", [(program, "/proj")]),
+                          generated=("arid-shoal",))
+                merge.assert_called_with("0", "arid-shoal", "1")
+        with mock.patch.object(names, "merge") as merge:
+            self.tidy(("mine", [("claude", "/proj")]), ("proj", [("claude", "/proj")]))
+            self.assertEqual(self.tidy(("arid-shoal", [("claude", "/arid-shoal")]),
+                                       generated=("arid-shoal",)), ["arid-shoal"])
+            merge.assert_not_called()
 
     def test_helpers_do_not_count(self):
         self.assertEqual(self.tidy(("arid-shoal", [("claude", "/a"), ("codex", "/b", "agent: Review")]),
@@ -160,6 +175,75 @@ class Sessions(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 names.tidy()
             projects.assert_not_called()
+
+
+class Merge(unittest.TestCase):
+    MOVES = [("window", "move", "-s", "old", "w2", "--to", "new"),
+             ("window", "move", "-s", "old", "w1", "--to", "new", "--focus")]
+    SELECT = ("-C", "app", "do", "session.select", "session_id=new", "window_id=w1", "--json")
+    KILL = ("session", "kill", "old")
+
+    def merge(self, owner="app", late=(), fail=None, agent_in="w1", renamed_after=None):
+        """Returns the changes made, with Rex refusing any command that contains fail."""
+        blocks = [dict(block_id="b1", window_id="w1", owner=owner), dict(block_id="b2", window_id="w2")]
+        calls = []
+
+        def rex(*args):
+            if args[:2] == ("session", "inspect"):
+                return {"active_window_id": "w1", "windows": [{"window_id": "w1"}, {"window_id": "w2"}]}
+            if args[:2] == ("session", "ls"):
+                renamed = renamed_after is not None and len(calls) >= renamed_after
+                return {"sessions": [{"session_id": "old", "label": "Mine" if renamed else "arid-shoal"}]}
+            if args[:2] == ("block", "ls"):
+                return {"blocks": blocks or list(late)}
+            if fail in args:
+                raise RuntimeError("refused")
+            calls.append(args)
+            if args[:2] == ("window", "move"):
+                blocks[:] = [b for b in blocks if b["window_id"] != args[4]]
+            return {}
+        names.emptied.clear()
+        with mock.patch.object(names, "rex", side_effect=rex), \
+             mock.patch.object(names, "agents", return_value=[(agent_in, "/proj")]), \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            try:
+                names.merge("old", "arid-shoal", "new")
+            except (LookupError, RuntimeError):
+                calls.append("failed")
+        return calls
+
+    def test_moves_every_tab_then_shows_the_active_one(self):
+        self.assertEqual(self.merge(), [*self.MOVES, self.SELECT, self.KILL])
+
+    def test_agent_moves_last_so_a_failed_merge_is_retried(self):
+        self.assertEqual(self.merge(agent_in="w2"), [*self.MOVES[::-1], self.SELECT, self.KILL])
+        self.assertEqual(self.merge(agent_in="w2", fail="w1"), ["failed"])
+
+    def test_session_no_app_has_shown_does_not_take_over_the_app(self):
+        self.assertEqual(self.merge(owner=None), [*self.MOVES, self.KILL])
+
+    def test_app_that_refuses_does_not_stop_the_merge(self):
+        self.assertEqual(self.merge(fail="do"), [*self.MOVES, self.KILL])
+
+    def test_session_with_anything_left_is_never_killed(self):
+        self.assertEqual(self.merge(late=[{"block_id": "new"}]), [*self.MOVES, self.SELECT])
+        self.assertEqual(self.merge(fail="w1"), [self.MOVES[0], "failed"])
+
+    def test_rename_during_the_merge_stops_it(self):
+        self.assertEqual(self.merge(renamed_after=0), ["failed"])
+        self.assertEqual(self.merge(renamed_after=1), [self.MOVES[0], "failed"])
+        self.assertEqual(self.merge(renamed_after=3), [*self.MOVES, self.SELECT])
+
+    def test_failed_close_is_retried(self):
+        self.assertEqual(self.merge(fail="kill"), [*self.MOVES, self.SELECT, "failed"])
+        session = {"session_id": "old", "label": "arid-shoal"}
+        with mock.patch.object(names, "list_sessions", return_value=[session]), \
+             mock.patch.object(names, "default_labels", return_value={"old": "arid-shoal"}), \
+             mock.patch.object(names, "list_blocks", return_value=[]), \
+             mock.patch.object(names, "rex") as rex:
+            names.tidy()
+        rex.assert_called_once_with(*self.KILL)
+        self.assertEqual(names.emptied, set())
 
 
 class Install(unittest.TestCase):
