@@ -69,8 +69,6 @@ uv run python -m unittest discover tests
 
 The tests use a pretend Rex, so they don't touch your sessions.
 
-## License and disclaimer
+## License
 
 [MIT](LICENSE). It comes with no warranty, so use it at your own risk.
-
-This is an independent, unofficial project. It isn't affiliated with or endorsed by the makers of Rex or of any agent it works with, and their names belong to them.
