@@ -51,6 +51,10 @@ class Sessions(unittest.TestCase):
         self.assertEqual(self.tidy(("zed", []), ("Beta", []), ("humming-summit", [("codex", "/x/proj")])),
                          ["Beta", "proj", "zed"])
 
+    def test_quiet_oasis_is_a_generated_name(self):
+        self.assertEqual(self.tidy(("quiet-oasis", [("codex", "/x/cassutt-iiim")])),
+                         ["cassutt-iiim"])
+
     def test_hidden_folder_loses_its_dot(self):
         self.assertEqual(self.tidy(("dawn-moor", [("claude", "/x/.config")])), ["config"])
 

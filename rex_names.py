@@ -26,7 +26,7 @@ PROBLEMS = (LookupError, OSError, RuntimeError, TypeError, ValueError, subproces
 
 # The words Rex 1.0.1 builds session names from, such as humming-summit. If a newer Rex
 # has more, sessions using them keep Rex's name until the words are added here.
-FIRST = set("""arid bold calm dawn amber brave crisp dusty eager lunar misty solar still tidal
+FIRST = set("""arid bold calm dawn amber brave crisp dusty eager lunar misty quiet solar still tidal
     wispy cosmic fading floral gentle hidden lively silent sunlit humming morning rolling
     drifting electric floating polished restless twilight""".split())
 SECOND = set("""cove dune mesa moor pine reef isle vale atoll basin brook cedar cliff ember fjord
